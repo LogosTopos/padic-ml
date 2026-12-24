@@ -17,6 +17,8 @@
 from padic_ml import _array
 from padic_ml import _movement
 from padic_ml import _tangent
+from padic_ml import deep
+from padic_ml import radix
 from padic_ml import losses
 from padic_ml import ops
 from padic_ml import optimizers
@@ -61,6 +63,7 @@ __all__ = [
     'array',
     'asarray',
     'concatenate',
+    'deep',
     'grad',
     'ispadic',
     'losses',
@@ -70,6 +73,7 @@ __all__ = [
     'optimizers',
     'pinfo',
     'power',
+    'radix',
     'reshape',
     'stack',
     'subtract',
