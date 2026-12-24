@@ -1,8 +1,10 @@
 # 赋值、联合更新与 3 进模型
 
+**当前入口**是[深层网络与训练器](deep.md)。`pml.deep.fit` 联合求解全部可见层的参数，`pml.deep.hybrid` 换到样本可以分别观测的坐标后，用连续优化处理剩下的位。示例从两列整数样本开始，可以直接运行。精确任务优先用 `fit`。目前尚未观察到 Muon 正交化在这组深层任务上的独立优势。
+
 如果读出权重含有因子 $3^s$，其输入方向的第 $j$ 位最早只能在输出的第 $j+s$ 位显现。提前固定这个方向会在证据出现前排除可能的解。本分支从这个观察出发，研究哪些参数应同时更新、哪些应该等待，以及如何避免枚举所有数字组合。
 
-**目前最有用的结论**是，允许尚不可观测的参数保持自由，再按当前残差决定新方向，能显著改善低位降秩的回归。对初始满秩的目标，统一和延迟两种调度在小实验中完全相同。这里的快速更新利用了模型的代数结构。
+在早期的低秩回归实验中，允许尚不可观测的参数保持自由，再按当前残差决定新方向，能显著改善恢复率。对初始满秩的目标，统一和延迟两种调度在小实验中完全相同。这里的快速更新利用了模型的代数结构。
 
 **新增训练接口** [pml.optimizers.muon 和 muon_step](tree_muon.md) 已进入主包。前者构造矩阵动量提案，后者用同批次的真实损失做验收。原有 SGD 和 Adam 的调用方式不变。实验代码保留在本目录。
 
@@ -10,6 +12,9 @@
 
 | 需要验证的问题 | 主要结果 | 推导与复现 |
 |---|---|---|
+| 深度能否扩展函数类 | 同样 16 个权重，使用首层静态特征时最优为 7/9，读取中间进位后能全对 | [表达力与上界](deep_audit.md) |
+| 全连接隐藏层能否联合训练 | 四组共 256 个随机网络全部恢复。在额外条件任务上，换坐标后的两种多步方法均有 64/64 达到模型上限 | [推导、接口和对照](deep.md) |
+| 只读已有标签如何纠错 | 宽度 8、10% 独立 ±1 错标，32 个候选能在 61/64 次恢复完整测试输出，20% 时仅 2/64 | [被动错标实验](deep_noise.md) |
 | 多矩阵 Muon 能否跨越分叉 | 在 10% 错标的双表回归中实际训练最多 32,768 个参数。测试首位和四位命中率可能偏好不同方法 | [训练、反例与消融](tree_muon.md) |
 | 所有单坐标斜率都平坦怎么办 | 用平方模 3 的像推断一张表的首位，在相同训练集上将未见配对四位准确率从 1.29% 提到 96.08% | [被动观测初始化](unlock.py) |
 | 仿射斜率能否省掉逐参数的全图重算 | 每个样本和输出只需对至多一个数字做修正。支持分类和回归 | [推导与计时](slope.md) |
@@ -40,6 +45,10 @@ python -m experiments.valuation.multiscale
 python -m experiments.valuation.noise_grid
 
 # JAX
+python -m experiments.valuation.deep_bench
+python -m experiments.valuation.deep_direct
+python -m experiments.valuation.deep_audit
+python -m experiments.valuation.deep_noise
 python -m experiments.valuation.pair_net
 python -m experiments.valuation.unlock
 python -m experiments.valuation.slope_bench
@@ -49,8 +58,8 @@ python -m experiments.valuation.radix_bench
 验证本目录，包括与原库的交叉检查
 
 ```bash
-python -m pytest -q tests/_muon_test.py experiments/valuation
-JAX_ENABLE_X64=1 python -m pytest -q tests/_muon_test.py experiments/valuation
+python -m pytest -q tests/_muon_test.py tests/*deep*test.py experiments/valuation
+JAX_ENABLE_X64=1 python -m pytest -q tests/_muon_test.py tests/*deep*test.py experiments/valuation
 ```
 
 ## 在自己的数据上使用
@@ -81,8 +90,8 @@ print(state.depth, trace)
 
 普通样本的形状为 X[B,d]、G[B,m]、y[B]。交叉布局的形状为 X[n,d]、G[l,m]、Y[n,l]，调用 prepare(x,g,grid=True)。只在所有输入与上下文组合都可观测时使用后者。相同设计可以复用预处理。两种模式都要求有符号整数，示例规模使用 int64。训练结果的 depth 表示通过验收的精度，低于请求值意味着提前停止。[disk.py](disk.py) 额外在普通样本上用原库圆盘的真实损失逐步验收，速度表只计 NumPy 版本。
 
-## 后续实验
+## 仍待验证的问题
 
-双表模型的第一位可以从平方的像得到，四位准确率却仍受细位学习影响。先比较等预算的学习率搜索与分阶段控制矩阵更新，再把最好的两种方法用于有跨输出混合的网络。当前模型各通道共享数据索引，前向没有跨通道混合。需要把这点和全连接隐藏层区别开来。
+双表模型各通道共享数据索引，深层网络则在每层显式混合通道。深层网络目前让每个残差块至少延迟一位，因此训练精度限制了可用深度。要在固定位数下堆叠更多块，需要重新处理同一位上多层参数的非线性耦合。
 
-噪声实验也有两种不同条件。双表模型与移位模型只用已有样本。三次网络的两读纠错允许选取上下文，普通随机输入上没有这种便利。后续应单独报告每个条件下的观测数、训练损失和未见样本的预测精度。
+在有大量重复特征的算术任务上，投票已经能接近理论上限。评估 Muon 的独立价值还需要更大模型、重复率更低的特征和同预算的动量对照。三次网络的两读纠错允许主动选取上下文，不能直接与只读一批样本的纠错结果合并。

@@ -1,6 +1,6 @@
 # 仿射层的单侧斜率
 
-`slope.affine_slopes(w, x, y)` 返回目标均值和原库的 `Slopes`。它支持真实的分叉、开边及半径并列。加速来自仿射层的稀疏结构。即使多个参数必须一起移动才有进展，单坐标斜率仍可能全部为零，联合选位需要额外信息。
+`padic_ml.affine.affine_slopes(w, x, y)` 返回目标均值和原库的 `Slopes`。它支持真实的分叉、开边及半径并列。加速来自仿射层的稀疏结构。即使多个参数必须一起移动才有进展，单坐标斜率仍可能全部为零，联合选位需要额外信息。
 
 ## 接入
 
@@ -8,16 +8,16 @@
 from functools import partial
 
 import padic_ml as pml
-from experiments.valuation import slope
+from padic_ml import affine
 
 options = dict(loss='direct', integer_centers=True)
-forward = partial(slope.affine_loss, **options)
-derivative = partial(slope.affine_slopes, **options)
+forward = partial(affine.affine_loss, **options)
+derivative = partial(affine.affine_slopes, **options)
 step = pml.optimizers.muon_step(forward, optimizer, value_and_grad=derivative)
 w, state, report = step(w, state, x, y)
 ```
 
-`optimizer` 和 `state` 由调用方提供。一次调用处理一个 $d\times m$ 权重圆盘矩阵，输入为 $B\times d$ 的精确点。回归目标为 $B\times m$ 的精确点，分类时用 `loss='ce', temperature=1.0` 和长为 $B$ 的合法整数标签。输入末列加 1 即可学习偏置。选项在编译时固定。全部参数保守地属于同一组，适合对完整提案做验收的 Muon。原库按组调度的算法仍应使用原有分组器。
+`optimizer` 和 `state` 由调用方提供。一次调用处理一个 $d\times m$ 权重圆盘矩阵，输入为 $B\times d$ 的精确点。回归目标为 $B\times m$ 的精确点或固定圆盘，分类时用 `loss='ce', temperature=1.0` 和长为 $B$ 的合法整数标签。输入末列加 1 即可学习偏置。选项在编译时固定。全部参数保守地属于同一组，适合对完整提案做验收的 Muon。原库按组调度的算法仍应使用原有分组器。
 
 默认路径用原库计算中心，支持负赋值。`integer_centers=True` 直接用机器整数矩阵乘法，要求每一步的中心、乘积、累加及标签差都在精确表示范围内，且输入和参数中心是整数。仅当这些条件对试探步也成立时启用。两条路径均假设不发生截断导致的半径扩张、赋值溢出、斜率上下溢，且 $(p-1)^2$ 能用输入及权重的整数类型表示。适合小素数、有限精度的训练。更一般的图、含非零半径的输入及容量边界应使用原库。
 
@@ -28,6 +28,8 @@ w, state, report = step(w, state, x, y)
 $$
 R=\max_j |x_j|_p r_j.
 $$
+
+若目标本身是半径为 $r_y$ 的圆盘，回归残差半径取 $\max(R,r_y)$。$r_y=R$ 时收缩任一权重均不能降低残差半径，$r_y>R$ 时权重的两个方向对半径都没有一阶影响。
 
 所有达到最大值的项都能单独增大 $R$。仅当赢家唯一时，收缩该坐标才能降低 $R$。在顶点设 $r_j=p^{-k}$，中心当前第 $k$ 位为 $a$，输入 $x_j=p^t u$，$u$ 为单位。回归用中心残差 $z$，分类用输出中心 $z$。若 $|z|_p\le R$，令 $e=z/p^{k+t}\bmod p$。改选数字 $q$ 后，新的剩余类为
 

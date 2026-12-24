@@ -2,7 +2,11 @@
 
 > **Research branch** · [Experiments and reproduction guide](experiments/valuation/README.md)
 >
-> This fork adds [Muon on disk trees](experiments/valuation/tree_muon.md),
+> Start with the [ternary residual network and joint training guide](experiments/valuation/deep.md).
+> `pml.deep.fit` solves visible weight digits across layers. `pml.deep.hybrid`
+> adds checked Muon steps for the unresolved digits.
+>
+> This fork also adds [Muon on disk trees](experiments/valuation/tree_muon.md),
 > [fast affine slopes](experiments/valuation/slope.md),
 > [joint fitting with noisy observations](experiments/valuation/noise_grid.md)
 > and [radix gates](experiments/valuation/expressivity.md).
