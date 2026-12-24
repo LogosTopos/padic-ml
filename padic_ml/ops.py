@@ -477,12 +477,67 @@ def _normalize_axes(
 @jax.jit
 def _sum_centers(x: PArray) -> PArray:
   """Adds exact-point disks along axis 0 (length >= 1)."""
+  p = x.p
+  dtype = x.dtype
+  float_dtype = x.log_radius.dtype
+  n_terms = x.unit.shape[0]
+  digits, bound = _numerics.max_digits(p, dtype)
+  max_term = bound // n_terms
 
-  def step(total: PArray, term: PArray):
-    return add(total, term), None
+  def _scan_sum(operands: tuple[PArray, jax.Array, jax.Array, jax.Array]) -> PArray:
+    pa, _, _, _ = operands
 
-  total, _ = jax.lax.scan(step, x[0], x[1:])
-  return total
+    def step(total: PArray, term: PArray):
+      return add(total, term), None
+
+    total, _ = jax.lax.scan(step, pa[0], pa[1:])
+    return total
+
+  if digits >= 1 and max_term >= 1 and x.unit.size > 0:
+    zero = jnp.zeros((), dtype=dtype)
+    one = jnp.ones((), dtype=dtype)
+    i_max = jnp.asarray(jnp.iinfo(dtype).max, dtype=dtype)
+    p_dt = jnp.asarray(p, dtype=dtype)
+    max_shift = jnp.asarray(digits - 1, dtype=dtype)
+    max_term_dt = jnp.asarray(max_term, dtype=dtype)
+
+    nz = x.unit != zero
+    any_nz = jnp.any(nz, axis=0)
+    v_min = jnp.where(
+        any_nz,
+        jnp.min(jnp.where(nz, x.valuation, i_max), axis=0),
+        zero,
+    )
+    v_hi_cap = jnp.minimum(v_min, i_max - max_shift) + max_shift
+    shift_ok = ~nz | (x.valuation <= v_hi_cap[None, ...])
+    safe_shift = jnp.where(nz & shift_ok, x.valuation - v_min[None, ...], zero)
+    pow_p = p_dt**safe_shift
+    unit_cap = max_term_dt // jnp.maximum(pow_p, one)
+    unit_ok = ~nz | ((x.unit <= unit_cap) & (x.unit >= -unit_cap))
+    val_headroom = ~any_nz | (
+        v_min <= jnp.asarray(int(jnp.iinfo(dtype).max) - digits, dtype=dtype)
+    )
+    active = nz & shift_ok & unit_ok
+    fast_ok = jnp.all(shift_ok & unit_ok) & jnp.all(val_headroom)
+
+    scaled = jnp.where(active, x.unit * pow_p, zero)
+    total_scaled = jnp.sum(scaled, axis=0, dtype=dtype)
+    fast_u, v_offset = _numerics.decompose_int(total_scaled, p)
+    fast_v = jnp.where(fast_u == zero, zero, v_min + v_offset)
+    fast_lr = jnp.full(fast_u.shape, -jnp.inf, dtype=float_dtype)
+    fast_out = PArray(unit=fast_u, valuation=fast_v, log_radius=fast_lr, p=p)
+    _, out = jax.lax.while_loop(
+        lambda state: ~state[0],
+        lambda _: (
+            jnp.asarray(True),
+            _scan_sum((x, active, pow_p, v_min)),
+        ),
+        (fast_ok, fast_out),
+    )
+    return out
+
+  dummy = jnp.zeros((), dtype=dtype)
+  return _scan_sum((x, jnp.zeros((), dtype=jnp.bool_), dummy, dummy))
 
 
 @_array.record_op('sum')
@@ -524,7 +579,7 @@ def sum(  # pylint: disable=redefined-builtin
       else kept_shape
   )
   reduce_size = math.prod(x.shape[i] for i in axes)
-  if reduce_size == 0:
+  if reduce_size == 0 or 0 in kept_shape:
     return _exact_zeros(out_shape, x)
 
   # Move the reduced axes to the front and flatten them into axis 0.
@@ -550,13 +605,116 @@ def sum(  # pylint: disable=redefined-builtin
 
 @jax.jit
 def _matmul_centers(a: PArray, b: PArray) -> PArray:
-  """Adds exact-point products a[k] * b[k] along axis 0 (length >= 1)."""
+  """Contracts exact-point 2D+ matrices `a` (..., m, k) and `b` (..., k, n)."""
+  p = a.p
+  dtype = a.dtype
+  float_dtype = a.log_radius.dtype
+  k = a.shape[-1]
+  digits, bound = _numerics.max_digits(p, dtype)
+  limit_per_term = bound // k
+  val_cap_int = (int(jnp.iinfo(dtype).max) - digits) // 2
 
-  def step(total: PArray, terms: tuple[PArray, PArray]):
-    return add(total, multiply(*terms)), None
+  def _scan_matmul(
+      operands: tuple[PArray, PArray, jax.Array, jax.Array, jax.Array, jax.Array],
+  ) -> PArray:
+    pa, pb, _, _, _, _ = operands
+    a_terms = _map_fields(pa, lambda x: jnp.moveaxis(x, -1, 0)[..., None])
+    b_terms = _map_fields(pb, lambda x: jnp.moveaxis(x, -2, 0)[..., None, :])
 
-  total, _ = jax.lax.scan(step, multiply(a[0], b[0]), (a[1:], b[1:]))
-  return total
+    def step(total: PArray, terms: tuple[PArray, PArray]):
+      return add(total, multiply(*terms)), None
+
+    total, _ = jax.lax.scan(
+        step, multiply(a_terms[0], b_terms[0]), (a_terms[1:], b_terms[1:])
+    )
+    return total
+
+  if (
+      digits >= 1
+      and limit_per_term >= 1
+      and val_cap_int >= 0
+      and a.unit.size > 0
+      and b.unit.size > 0
+  ):
+    zero = jnp.zeros((), dtype=dtype)
+    one = jnp.ones((), dtype=dtype)
+    i_max = jnp.asarray(jnp.iinfo(dtype).max, dtype=dtype)
+    p_dt = jnp.asarray(p, dtype=dtype)
+    max_shift = jnp.asarray(digits - 1, dtype=dtype)
+    bound_dt = jnp.asarray(bound, dtype=dtype)
+    limit_dt = jnp.asarray(limit_per_term, dtype=dtype)
+    val_cap = jnp.asarray(val_cap_int, dtype=dtype)
+
+    nz_a = a.unit != zero
+    any_a = jnp.any(nz_a, axis=-1)
+    v_a_min = jnp.where(
+        any_a, jnp.min(jnp.where(nz_a, a.valuation, i_max), axis=-1), zero
+    )
+    v_a_hi = jnp.minimum(v_a_min, i_max - max_shift) + max_shift
+    shift_a_ok = ~nz_a | (a.valuation <= v_a_hi[..., None])
+    shift_a = jnp.where(
+        nz_a & shift_a_ok, a.valuation - v_a_min[..., None], zero
+    )
+    pow_a = p_dt**shift_a
+    cap_a = bound_dt // jnp.maximum(pow_a, one)
+    u_a_ok = ~nz_a | ((a.unit <= cap_a) & (a.unit >= -cap_a))
+    tilde_a = jnp.where(nz_a & shift_a_ok & u_a_ok, a.unit * pow_a, zero)
+    abs_a = jnp.where(tilde_a >= zero, tilde_a, -tilde_a)
+    max_abs_a = jnp.max(abs_a)
+
+    nz_b = b.unit != zero
+    any_b = jnp.any(nz_b, axis=-2)
+    v_b_min = jnp.where(
+        any_b, jnp.min(jnp.where(nz_b, b.valuation, i_max), axis=-2), zero
+    )
+    v_b_hi = jnp.minimum(v_b_min, i_max - max_shift) + max_shift
+    shift_b_ok = ~nz_b | (b.valuation <= v_b_hi[..., None, :])
+    shift_b = jnp.where(
+        nz_b & shift_b_ok, b.valuation - v_b_min[..., None, :], zero
+    )
+    pow_b = p_dt**shift_b
+    cap_b = bound_dt // jnp.maximum(pow_b, one)
+    u_b_ok = ~nz_b | ((b.unit <= cap_b) & (b.unit >= -cap_b))
+    tilde_b = jnp.where(nz_b & shift_b_ok & u_b_ok, b.unit * pow_b, zero)
+    abs_b = jnp.where(tilde_b >= zero, tilde_b, -tilde_b)
+    max_abs_b = jnp.max(abs_b)
+
+    prod_ok = (max_abs_b == zero) | (
+        max_abs_a <= limit_dt // jnp.maximum(max_abs_b, one)
+    )
+    val_a_ok = ~any_a | ((v_a_min <= val_cap) & (v_a_min >= -val_cap))
+    val_b_ok = ~any_b | ((v_b_min <= val_cap) & (v_b_min >= -val_cap))
+    fast_ok = (
+        jnp.all(shift_a_ok & u_a_ok)
+        & jnp.all(shift_b_ok & u_b_ok)
+        & prod_ok
+        & jnp.all(val_a_ok)
+        & jnp.all(val_b_ok)
+    )
+
+    raw_dot = jnp.matmul(
+        tilde_a,
+        tilde_b,
+        preferred_element_type=dtype,
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    fast_u, v_offset = _numerics.decompose_int(raw_dot, p)
+    v_base = v_a_min[..., :, None] + v_b_min[..., None, :]
+    fast_v = jnp.where(fast_u == zero, zero, v_base + v_offset)
+    fast_lr = jnp.full(fast_u.shape, -jnp.inf, dtype=float_dtype)
+    fast_out = PArray(unit=fast_u, valuation=fast_v, log_radius=fast_lr, p=p)
+    _, out = jax.lax.while_loop(
+        lambda state: ~state[0],
+        lambda _: (
+            jnp.asarray(True),
+            _scan_matmul((a, b, tilde_a, tilde_b, v_a_min, v_b_min)),
+        ),
+        (fast_ok, fast_out),
+    )
+    return out
+
+  dummy = jnp.zeros((), dtype=dtype)
+  return _scan_matmul((a, b, dummy, dummy, dummy, dummy))
 
 
 # Caps the temporary (..., m, chunk, n) broadcast array at 32x the output size
@@ -607,22 +765,11 @@ def matmul(
   contract_size = a_2d.shape[-1]
 
   squeeze_axes = (-2,) * (a_ndim == 1) + (-1,) * (b_ndim == 1)
-  if contract_size == 0:
-    out_2d_shape = batch_shape + (a_2d.shape[-2], b_2d.shape[-1])
+  out_2d_shape = batch_shape + (a_2d.shape[-2], b_2d.shape[-1])
+  if contract_size == 0 or 0 in out_2d_shape:
     out_2d = _exact_zeros(out_2d_shape, a)
   else:
-    # Move k to axis 0, giving a terms of shape (k, ..., m, 1) and b terms of
-    # shape (k, ..., 1, n) that broadcast to (..., m, n). The terms are exact
-    # points at the centers.
-    centers = _matmul_centers(
-        _map_fields(
-            _to_exact_points(a_2d), lambda x: jnp.moveaxis(x, -1, 0)[..., None]
-        ),
-        _map_fields(
-            _to_exact_points(b_2d),
-            lambda x: jnp.moveaxis(x, -2, 0)[..., None, :],
-        ),
-    )
+    centers = _matmul_centers(_to_exact_points(a_2d), _to_exact_points(b_2d))
     if _array.is_recording_top_op():
       reduced = ~jnp.isneginf(centers.log_radius)
       if squeeze_axes:

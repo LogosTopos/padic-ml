@@ -1570,5 +1570,106 @@ class AnalyticGroupingTest(absltest.TestCase):
     self.assertEqual(_partition(sl_reassoc.groups), ((0, 1, 2),))
 
 
+
+class SparseAffineSlopesKernelTest(parameterized.TestCase):
+  """Checks `_sparse_affine_slopes_kernel` fast path against ray-JVP fallback."""
+
+  @parameterized.parameters((2, 1.0), (3, 0.7), (5, 1.5), (7, 1.0))
+  def test_fast_affine_matches_ray_fallback_direct_and_ce(self, p, temp):
+    int_dt = _dtypes()[-1]
+    x = jnp.asarray(
+        [[1, -2, 0, p], [p**2, 1, -1, 2], [0, 1, 2, -1]], dtype=int_dt
+    )
+    params = {
+        'w': pml.array(
+            jnp.asarray(
+                [[-1, 2], [p + 1, -p - 2], [0, 1], [-(p**2) - 1, 3]],
+                dtype=int_dt,
+            ),
+            log_radius=jnp.asarray(
+                [[-1.0, 0.0], [-1.0, -0.5], [-2.0, -jnp.inf], [0.0, -1.0]],
+                dtype=jnp.float32,
+            ),
+            p=p,
+        ),
+        'b': pml.array(
+            jnp.asarray([1, -2], dtype=int_dt),
+            log_radius=jnp.asarray([-1.0, -0.5], dtype=jnp.float32),
+            p=p,
+        ),
+    }
+    y_dir = jnp.asarray([[0, 1], [1, -1], [2, 0]], dtype=int_dt)
+    y_ce = jnp.asarray([0, 1, 0], dtype=int_dt)
+
+    dir_mean = lambda prm: pml.losses.direct_loss(
+        x @ prm['w'] + prm['b'], y_dir
+    ).mean()
+    dir_sum = lambda prm: pml.losses.direct_loss(
+        x @ prm['w'] + prm['b'], y_dir
+    ).sum()
+    ce_mean = lambda prm: pml.losses.softmax_cross_entropy(
+        x @ prm['w'] + prm['b'], y_ce, temperature=temp
+    ).mean()
+
+    orig_kernel = _tangent._sparse_affine_slopes_kernel
+    fast_flags = []
+
+    def wrapped_kernel(*args, **kwargs):
+      out = orig_kernel(*args, **kwargs)
+      fast_flags.append(out[0])
+      return out
+
+    def force_fallback_kernel(*args, **kwargs):
+      _, sl, mg, vd = orig_kernel(*args, **kwargs)
+      return jnp.asarray(False), sl, mg, vd
+
+    for name, fn in (
+        ('direct_mean', dir_mean),
+        ('direct_sum', dir_sum),
+        ('ce_mean', ce_mean),
+    ):
+      with self.subTest(loss=name):
+        fast_flags.clear()
+        with mock.patch.object(
+            _tangent, '_sparse_affine_slopes_kernel', side_effect=wrapped_kernel
+        ):
+          val_fast, sl_fast = jax.jit(pml.value_and_grad(fn))(params)
+        self.assertNotEmpty(fast_flags)
+
+        # Verify eager fast_ok is True on this mixed vertex/open-edge/tie input.
+        fast_flags.clear()
+        with mock.patch.object(
+            _tangent, '_sparse_affine_slopes_kernel', side_effect=wrapped_kernel
+        ):
+          pml.value_and_grad(fn)(params)
+        self.assertTrue(bool(fast_flags[-1]))
+
+        with mock.patch.object(
+            _tangent,
+            '_sparse_affine_slopes_kernel',
+            side_effect=force_fallback_kernel,
+        ):
+          val_ref, sl_ref = jax.jit(pml.value_and_grad(fn))(params)
+
+        np.testing.assert_allclose(val_fast, val_ref, rtol=1e-6, atol=1e-7)
+        np.testing.assert_array_equal(sl_fast.groups, sl_ref.groups)
+        for key in ('w', 'b'):
+          np.testing.assert_array_equal(
+              sl_fast.available[key], sl_ref.available[key]
+          )
+          np.testing.assert_allclose(
+              sl_fast.values[key], sl_ref.values[key], rtol=1e-6, atol=1e-7
+          )
+          np.testing.assert_allclose(
+              sl_fast.margins[key], sl_ref.margins[key], rtol=1e-5, atol=1e-12
+          )
+          np.testing.assert_allclose(
+              sl_fast.vertex_down[key],
+              sl_ref.vertex_down[key],
+              rtol=1e-6,
+              atol=1e-7,
+          )
+
+
 if __name__ == '__main__':
   absltest.main()

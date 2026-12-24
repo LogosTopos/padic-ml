@@ -2360,6 +2360,7 @@ class AffineGroupSpec:
   num_classes: int
   batch_size: int
   temp_is_one: bool
+  temperature: float = 1.0
   max_entries: int = dataclasses.field(
       default_factory=lambda: _MAX_FULL_ENTRIES
   )
@@ -3274,6 +3275,7 @@ def extract_group_inputs(
     num_classes, batch_size = 1, num_rows
     labels = jnp.zeros((batch_size,), dtype=jnp.int32)
     temp_is_one = True
+    temperature = 1.0
   elif isinstance(record, _array.SoftmaxCrossEntropyRecord):
     if isinstance(record.labels, jax.core.Tracer):
       tid = _tracer_trace_id(record.labels)
@@ -3285,6 +3287,7 @@ def extract_group_inputs(
     num_rows = batch_size * num_classes
     labels = record.labels.reshape(batch_size)
     temp_is_one = fractions.Fraction(record.temperature) == 1
+    temperature = float(record.temperature)
   else:
     return None
 
@@ -3319,6 +3322,7 @@ def extract_group_inputs(
             num_classes=num_classes,
             batch_size=batch_size,
             temp_is_one=temp_is_one,
+            temperature=temperature,
         ),
         arrays=AffineGroupArrays(
             center_unit=target.unit.reshape(num_rows),

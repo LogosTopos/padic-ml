@@ -2157,5 +2157,34 @@ class OpErrorsTest(parameterized.TestCase):
       call(pml.array(jnp.ones((2, 3), dtype=jnp.int32), p=3))
 
 
+
+class VectorizedCentersFastPathTest(parameterized.TestCase):
+  """Checks vectorized `_sum_centers` and `_matmul_centers` against explicit ops."""
+
+  @parameterized.product(p=(2, 3, 5), dtype=_DEFAULT_DTYPES)
+  def test_matmul_mixed_negative_valuations_matches_explicit(self, p, dtype):
+    a = pml.array(
+        unit=jnp.asarray([[1, -2, 0, 1], [-1, 1, 2, -1]], dtype=dtype),
+        valuation=jnp.asarray([[-2, 1, 0, 3], [0, -1, 2, -2]], dtype=dtype),
+        log_radius=jnp.asarray(
+            [[-1.0, -jnp.inf, -2.0, -0.5], [-jnp.inf, -1.5, -3.0, 0.0]],
+            dtype=jnp.float32,
+        ),
+        p=p,
+    )
+    b = pml.array(
+        unit=jnp.asarray([[1, -1], [2, 0], [-1, 1], [1, 2]], dtype=dtype),
+        valuation=jnp.asarray([[1, -1], [-2, 0], [0, 2], [-1, 1]], dtype=dtype),
+        log_radius=jnp.asarray(
+            [[-2.0, -1.0], [-0.5, -jnp.inf], [-1.0, -2.0], [0.0, -1.5]],
+            dtype=jnp.float32,
+        ),
+        p=p,
+    )
+    ref = MatmulTest._explicit_matmul(a, b)
+    got = jax.jit(ops.matmul)(a, b)
+    _assert_fields(got, ref.unit, ref.valuation, ref.log_radius)
+
+
 if __name__ == '__main__':
   absltest.main()

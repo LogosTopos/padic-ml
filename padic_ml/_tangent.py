@@ -31,6 +31,7 @@ over the tied terms' derivatives (the one-sided maximum
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 import dataclasses
 import fractions
+import functools
 import math
 import operator
 from typing import Any, NamedTuple, SupportsIndex
@@ -351,6 +352,488 @@ def _resolve_argnums(
   return resolved[0] if isinstance(checked_argnums, int) else resolved
 
 
+
+@functools.partial(jax.jit, static_argnums=(0, 12))
+def _sparse_affine_slopes_kernel(
+    spec: _grouping.AffineGroupSpec,
+    arrays: _grouping.AffineGroupArrays,
+    param_unit: jax.Array,
+    param_val: jax.Array,
+    param_log_r: jax.Array,
+    child_unit: jax.Array,
+    child_val: jax.Array,
+    vertex: jax.Array,
+    avail0: jax.Array,
+    out_of_range: jax.Array,
+    pos_speed: jax.Array,
+    neg_speed: jax.Array,
+    is_mean: bool,
+    primal_losses_flat: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Vectorized O(M*d + d*p) affine slopes, margins, and vertex_down kernel."""
+  prime = spec.prime
+  d = spec.num_params
+  num_rows = spec.num_rows
+  batch_size = spec.batch_size
+  num_classes = spec.num_classes
+  num_directions = prime + 1
+  loss_size = num_rows if spec.is_direct_loss else batch_size
+  float_dtype = param_log_r.dtype
+  int_dtype = arrays.center_unit.dtype
+
+  digits, bound = _numerics.max_digits(prime, int_dtype)
+  v_lim = min(
+      1 << 20, (int(jnp.iinfo(int_dtype).max) - max(digits, 1)) // 4
+  )
+  if digits < 1 or bound < 1 or v_lim < 1 or d == 0 or num_rows == 0:
+    z_sl = jnp.zeros((d, num_directions), dtype=float_dtype)
+    z_vd = jnp.zeros((d,), dtype=float_dtype)
+    return jnp.asarray(False), z_sl, z_sl, z_vd
+
+  zero_f = jnp.zeros((), dtype=float_dtype)
+  neg_inf_f = jnp.asarray(-jnp.inf, dtype=float_dtype)
+  p_f = jnp.asarray(prime, dtype=float_dtype)
+  ln_p = jnp.asarray(math.log(prime), dtype=float_dtype)
+
+  lr_bad = jnp.isnan(param_log_r) | jnp.isposinf(param_log_r)
+  lr_fin = jnp.isfinite(param_log_r)
+  safe_lr = jnp.where(lr_fin, param_log_r, zero_f)
+
+  bias_lr = arrays.bias_log_radius
+  bias_bad = jnp.isnan(bias_lr) | jnp.isposinf(bias_lr)
+  bias_fin = jnp.isfinite(bias_lr)
+  safe_bias_lr = jnp.where(bias_fin, bias_lr, zero_f)
+
+  target_lr = arrays.target_log_radius
+  target_bad = jnp.isnan(target_lr) | jnp.isposinf(target_lr)
+
+  losses_fin = jnp.all(jnp.isfinite(primal_losses_flat))
+  vert_avail_ok = jnp.all(~vertex | avail0)
+  no_oor = ~jnp.any(out_of_range)
+  no_row_red = ~jnp.any(arrays.row_reduced)
+
+  n_j_i32, n_j_fits = _grouping.int32_from_float(-safe_lr)
+  param_val_in = (param_unit == 0) | _grouping._in_int_range(
+      param_val, -v_lim, v_lim
+  )
+  n_j_in = ~vertex | (
+      n_j_fits
+      & (n_j_i32 >= jnp.int32(-v_lim))
+      & (n_j_i32 <= jnp.int32(v_lim))
+  )
+  ch_v_last = child_val[:, prime - 1]
+  ch_v_in = ~(vertex & avail0) | _grouping._in_int_range(
+      ch_v_last, -v_lim, v_lim
+  )
+
+  safe_n_j_dt = jnp.where(vertex & n_j_in, n_j_i32, jnp.int32(0)).astype(
+      int_dtype
+  )
+  safe_pv_dt = jnp.where(
+      (param_unit != 0) & param_val_in, param_val, 0
+  ).astype(int_dtype)
+  safe_n_j_i32 = jnp.where(vertex & n_j_in, n_j_i32, jnp.int32(0))
+  safe_pv_i32 = safe_pv_dt.astype(jnp.int32)
+  safe_chv_i32 = jnp.where(
+      vertex & avail0 & ch_v_in, ch_v_last, 0
+  ).astype(jnp.int32)
+
+  # Base-p digit delta_j mod p of each vertex center at level n_j.
+  has_q = vertex & (param_unit != 0) & (safe_n_j_i32 >= safe_pv_i32)
+  safe_kept = jnp.clip(
+      safe_n_j_i32 - safe_pv_i32, 0, max(0, digits - 1)
+  ).astype(int_dtype)
+  p_kept = jnp.asarray(prime, dtype=int_dtype) ** safe_kept
+  quot = jnp.floor_divide(param_unit, p_kept)
+  q_digit = jnp.where(
+      has_q, _grouping._mod_prime(quot, prime), jnp.int32(0)
+  )
+
+  cv_out_ok = (arrays.center_unit == 0) | _grouping._in_int_range(
+      arrays.center_val, -v_lim, v_lim
+  )
+  center_v_i32 = jnp.where(
+      (arrays.center_unit != 0) & cv_out_ok, arrays.center_val, 0
+  ).astype(jnp.int32)
+
+  chunk_step = _grouping._chunk_step_limit(num_rows, d, spec.max_entries)
+  v_sentinel = jnp.int32(4 * v_lim + 8)
+
+  # Pass 1: row log-radius maxima, unique winning coordinate, and row_v_lo.
+  row_param_max = jnp.full((num_rows,), -jnp.inf, dtype=float_dtype)
+  row_win_cnt = jnp.zeros((num_rows,), dtype=jnp.int32)
+  row_win_j = jnp.zeros((num_rows,), dtype=jnp.int32)
+  row_v_lo = jnp.where(
+      arrays.center_unit != 0, center_v_i32, v_sentinel
+  )
+  cv_all_in = jnp.asarray(True)
+  cu_coprime_ok = jnp.asarray(True)
+
+  has_primal_all = param_unit != 0
+  has_child_all = vertex & avail0
+  min_vj_all = jnp.where(
+      has_primal_all & has_child_all,
+      jnp.minimum(safe_pv_i32, safe_chv_i32),
+      jnp.where(has_primal_all, safe_pv_i32, safe_chv_i32),
+  )
+
+  for start in range(0, d, chunk_step):
+    end = min(start + chunk_step, d)
+    cu_c = arrays.coeff_unit[:, start:end]
+    cv_c = arrays.coeff_val[:, start:end]
+    nz_c = cu_c != 0
+    cv_in_c = ~nz_c | _grouping._in_int_range(cv_c, -v_lim, v_lim)
+    cv_all_in = cv_all_in & jnp.all(cv_in_c)
+    cu_coprime_ok = cu_coprime_ok & jnp.all(
+        ~nz_c | ((cu_c % jnp.asarray(prime, dtype=int_dtype)) != 0)
+    )
+    cv_i32_c = jnp.where(nz_c & cv_in_c, cv_c, 0).astype(jnp.int32)
+
+    act_c = nz_c & lr_fin[None, start:end] & cv_in_c
+    s_c, _ = _grouping.two_sum_finite(
+        safe_lr[None, start:end], -cv_i32_c.astype(float_dtype)
+    )
+    cand_c = jnp.where(act_c, s_c, neg_inf_f)
+    c_max = jnp.max(cand_c, axis=1)
+    c_max_fin = jnp.isfinite(c_max)
+    c_tied = act_c & c_max_fin[:, None] & (cand_c == c_max[:, None])
+    c_cnt = jnp.sum(c_tied, axis=1, dtype=jnp.int32)
+    c_win = jnp.argmax(c_tied.astype(jnp.int32), axis=1) + jnp.int32(start)
+
+    better = c_max > row_param_max
+    same = c_max_fin & (c_max == row_param_max)
+    row_win_cnt = jnp.where(
+        better, c_cnt, jnp.where(same, row_win_cnt + c_cnt, row_win_cnt)
+    )
+    row_win_j = jnp.where(better, c_win, row_win_j)
+    row_param_max = jnp.maximum(row_param_max, c_max)
+
+    any_term_c = nz_c & (has_primal_all[start:end] | has_child_all[start:end])[
+        None, :
+    ]
+    c_v_lo = jnp.min(
+        jnp.where(
+            any_term_c,
+            cv_i32_c + min_vj_all[None, start:end],
+            v_sentinel,
+        ),
+        axis=1,
+    )
+    row_v_lo = jnp.minimum(row_v_lo, c_v_lo)
+
+  row_v_lo = jnp.where(row_v_lo >= v_sentinel, jnp.int32(0), row_v_lo)
+  bias_cand = jnp.where(bias_fin, safe_bias_lr, neg_inf_f)
+  sym_R = jnp.maximum(row_param_max, bias_cand)
+  R_matches = jnp.all(sym_R == target_lr)
+  R_fin = jnp.isfinite(sym_R)
+  safe_R = jnp.where(R_fin, sym_R, zero_f)
+
+  bias_tied = R_fin & bias_fin & (safe_bias_lr == safe_R)
+  sole_winner = R_fin & ~bias_tied & (row_win_cnt == 1)
+  safe_win_j = jnp.clip(row_win_j, 0, max(0, d - 1))
+
+  center_log_norm = jnp.where(
+      arrays.center_unit != 0, -center_v_i32.astype(float_dtype), neg_inf_f
+  )
+  log_sem = jnp.maximum(center_log_norm, sym_R)
+  sem_fin = jnp.isfinite(log_sem)
+  safe_log_sem = jnp.where(sem_fin, log_sem, zero_f)
+
+  if spec.is_direct_loss:
+    pow_sem = jnp.where(sem_fin, p_f**safe_log_sem, zero_f)
+    pow_R = jnp.where(R_fin, p_f**safe_R, zero_f)
+    loss_terms_ok = jnp.all(jnp.isfinite(pow_sem) & jnp.isfinite(pow_R))
+    w_sem = pow_sem * ln_p
+    w_rad = (pow_R * ln_p) / jnp.asarray(2.0, dtype=float_dtype)
+    alpha_up = jnp.where(center_log_norm <= sym_R, w_sem - w_rad, -w_rad)
+
+    win_neg_spd = neg_speed[safe_win_j]
+    d_rad_down = (pow_R * ln_p * win_neg_spd) / jnp.asarray(
+        2.0, dtype=float_dtype
+    )
+    d_sem_down = pow_R * ln_p * win_neg_spd
+    dL_base = -d_rad_down
+    dL_exc = d_sem_down - d_rad_down
+    multi_class_down = jnp.asarray(False)
+  else:
+    sem_fin_bc = sem_fin.reshape(batch_size, num_classes)
+    valid_lbl = (arrays.labels >= 0) & (arrays.labels < num_classes)
+    safe_lbl = jnp.where(valid_lbl, arrays.labels, 0).astype(jnp.int32)
+    is_lbl = (
+        jnp.arange(num_classes, dtype=jnp.int32)[None, :] == safe_lbl[:, None]
+    )
+    logits_bc = -safe_log_sem.reshape(batch_size, num_classes)
+    chosen_z = jnp.take_along_axis(logits_bc, safe_lbl[:, None], axis=-1)[:, 0]
+    diff = logits_bc - chosen_z[:, None]
+    max_other = jnp.max(jnp.where(is_lbl, neg_inf_f, diff), axis=-1)
+    safe_max_other = jnp.where(jnp.isfinite(max_other), max_other, zero_f)
+    shifted = jnp.where(is_lbl, neg_inf_f, diff - safe_max_other[:, None])
+    sh_fin = jnp.isfinite(shifted)
+
+    temp = float(spec.temperature)
+    log2_scale = jnp.asarray(math.log2(prime) / temp, dtype=float_dtype)
+    ln_scale = jnp.asarray(math.log(prime) / temp, dtype=float_dtype)
+    w_other = jnp.where(
+        sh_fin,
+        jnp.exp2(log2_scale * jnp.where(sh_fin, shifted, zero_f)).astype(
+            float_dtype
+        ),
+        zero_f,
+    )
+    other_sum = jnp.sum(w_other, axis=-1)
+    is_pos = max_other > zero_f
+    pos_shift = jnp.maximum(safe_max_other, zero_f)
+    neg_shift_fin = jnp.isfinite(max_other) & ~is_pos
+    scale_nonpos = jnp.where(
+        neg_shift_fin,
+        jnp.exp2(
+            log2_scale * jnp.where(neg_shift_fin, max_other, zero_f)
+        ).astype(float_dtype),
+        zero_f,
+    )
+    denom_nonpos = jnp.asarray(1.0, dtype=float_dtype) + scale_nonpos * other_sum
+    denom_pos = (
+        jnp.exp2(log2_scale * (-pos_shift)).astype(float_dtype) + other_sum
+    )
+    prob_other = jnp.where(
+        is_pos[:, None],
+        w_other / denom_pos[:, None],
+        (scale_nonpos[:, None] * w_other) / denom_nonpos[:, None],
+    )
+    g_other = -ln_scale * prob_other
+    g_chosen = -jnp.sum(g_other, axis=-1)
+    g_flat = jnp.where(is_lbl, g_chosen[:, None], g_other).reshape(num_rows)
+    loss_terms_ok = (
+        jnp.all(sem_fin_bc)
+        & jnp.all(valid_lbl)
+        & jnp.all(jnp.isfinite(g_flat))
+    )
+
+    alpha_up = jnp.where(center_log_norm <= sym_R, g_flat, zero_f)
+    dL_base = jnp.zeros((num_rows,), dtype=float_dtype)
+    dL_exc = g_flat * neg_speed[safe_win_j]
+
+    is_v_win = vertex[safe_win_j]
+    down_eff = sole_winner & jnp.where(
+        is_v_win, center_log_norm <= sym_R, center_log_norm < sym_R
+    )
+    if num_classes > 1:
+      win_bc = safe_win_j.reshape(batch_size, num_classes)
+      eff_bc = down_eff.reshape(batch_size, num_classes)
+      tagged = jnp.where(
+          eff_bc,
+          win_bc,
+          -1 - jnp.arange(num_classes, dtype=jnp.int32)[None, :],
+      )
+      sorted_w = jnp.sort(tagged, axis=1)
+      multi_class_down = jnp.any(sorted_w[:, 1:] == sorted_w[:, :-1])
+    else:
+      multi_class_down = jnp.asarray(False)
+
+  # Downward O(M + d*p) scatter via unique winning coordinate per row.
+  is_v_i = vertex[safe_win_j]
+  cu_win = jnp.take_along_axis(
+      arrays.coeff_unit, safe_win_j[:, None], axis=1
+  )[:, 0]
+  cv_win = jnp.take_along_axis(
+      arrays.coeff_val, safe_win_j[:, None], axis=1
+  )[:, 0]
+  cv_win_i32 = jnp.where(
+      _grouping._in_int_range(cv_win, -v_lim, v_lim), cv_win, 0
+  ).astype(jnp.int32)
+  m_i = safe_n_j_i32[safe_win_j] + cv_win_i32
+  c_eq_m = (arrays.center_unit != 0) & (center_v_i32 == m_i)
+  c_mod_p = jnp.where(
+      c_eq_m, _grouping._mod_prime(arrays.center_unit, prime), jnp.int32(0)
+  )
+  cu_mod_p = _grouping._mod_prime(cu_win, prime)
+  inv_cu = _grouping._mod_inv_prime(cu_mod_p, prime)
+  shift_mod_p = _grouping._mod_mul_prime(c_mod_p, inv_cu, prime)
+  rho_star = jnp.remainder(
+      q_digit[safe_win_j] - shift_mod_p + jnp.int32(prime), jnp.int32(prime)
+  )
+
+  dL_open = jnp.where(center_log_norm < sym_R, dL_exc, dL_base)
+  has_exc = sole_winner & is_v_i & (center_log_norm <= sym_R)
+  base_val = jnp.where(~sole_winner, zero_f, jnp.where(is_v_i, dL_base, dL_open))
+  delta_val = jnp.where(has_exc, dL_exc - dL_base, zero_f)
+
+  base_abs = jnp.abs(base_val)
+  delta_abs = jnp.where(has_exc, jnp.abs(dL_exc) - jnp.abs(dL_base), zero_f)
+  row_min_down = jnp.where(
+      ~sole_winner,
+      zero_f,
+      jnp.where(
+          is_v_i,
+          jnp.where(has_exc, jnp.minimum(dL_base, dL_exc), dL_base),
+          dL_open,
+      ),
+  )
+
+  flat_jp = safe_win_j * jnp.int32(prime) + rho_star
+  base_sum_j = jax.ops.segment_sum(base_val, safe_win_j, num_segments=d)
+  delta_sum_jp = jax.ops.segment_sum(
+      delta_val, flat_jp, num_segments=d * prime
+  ).reshape(d, prime)
+  slopes_down_sum = base_sum_j[:, None] + delta_sum_jp
+
+  base_abs_j = jax.ops.segment_sum(base_abs, safe_win_j, num_segments=d)
+  delta_abs_jp = jax.ops.segment_sum(
+      delta_abs, flat_jp, num_segments=d * prime
+  ).reshape(d, prime)
+  margins_down_sum = jnp.maximum(base_abs_j[:, None] + delta_abs_jp, zero_f)
+
+  vertex_down_sum = jax.ops.segment_sum(
+      row_min_down, safe_win_j, num_segments=d
+  )
+
+  # Pass 2: upward slopes & margins, TwoSum tie check, and capacity check.
+  tol_r = jnp.asarray(8.0 * _ROUNDING_UNIT, dtype=float_dtype) * jnp.maximum(
+      jnp.asarray(1.0, dtype=float_dtype), jnp.abs(safe_R)
+  )
+  row_near_cnt = (
+      R_fin & bias_fin & (safe_bias_lr >= safe_R - tol_r)
+  ).astype(jnp.int32)
+  row_near_inexact = jnp.zeros((num_rows,), dtype=jnp.bool_)
+  row_term_mag = jnp.zeros((num_rows,), dtype=float_dtype)
+  cap_shifts_ok = jnp.asarray(True)
+  bound_cap_f32 = jnp.asarray(float(bound) * 0.99, dtype=float_dtype)
+
+  pu_abs_all = jnp.abs(param_unit.astype(float_dtype))
+  chu_abs_all = jnp.where(
+      has_child_all,
+      jnp.abs(child_unit[:, prime - 1].astype(float_dtype)),
+      zero_f,
+  )
+
+  up_slope_chunks: list[jax.Array] = []
+  up_abs_chunks: list[jax.Array] = []
+  for start in range(0, d, chunk_step):
+    end = min(start + chunk_step, d)
+    w = end - start
+    cu_c = arrays.coeff_unit[:, start:end]
+    cv_c = arrays.coeff_val[:, start:end]
+    nz_c = cu_c != 0
+    cv_in_c = ~nz_c | _grouping._in_int_range(cv_c, -v_lim, v_lim)
+    cv_i32_c = jnp.where(nz_c & cv_in_c, cv_c, 0).astype(jnp.int32)
+
+    act_c = nz_c & lr_fin[None, start:end] & cv_in_c
+    s_c, e_c = _grouping.two_sum_finite(
+        safe_lr[None, start:end], -cv_i32_c.astype(float_dtype)
+    )
+    tied_c = act_c & R_fin[:, None] & (s_c == safe_R[:, None])
+    up_c = jnp.where(
+        tied_c, alpha_up[:, None] * pos_speed[None, start:end], zero_f
+    )
+    if spec.is_direct_loss:
+      up_slope_chunks.append(jnp.sum(up_c, axis=0))
+      up_abs_chunks.append(jnp.sum(jnp.abs(up_c), axis=0))
+    else:
+      up_b_c = jnp.sum(up_c.reshape(batch_size, num_classes, w), axis=1)
+      up_slope_chunks.append(jnp.sum(up_b_c, axis=0))
+      up_abs_chunks.append(jnp.sum(jnp.abs(up_b_c), axis=0))
+
+    near_c = act_c & R_fin[:, None] & (s_c >= (safe_R - tol_r)[:, None])
+    row_near_cnt = row_near_cnt + jnp.sum(near_c, axis=1, dtype=jnp.int32)
+    row_near_inexact = row_near_inexact | jnp.any(
+        near_c & (e_c != zero_f), axis=1
+    )
+
+    hp_c = nz_c & has_primal_all[None, start:end]
+    hc_c = nz_c & has_child_all[None, start:end]
+    sh_p = cv_i32_c + safe_pv_i32[None, start:end] - row_v_lo[:, None]
+    sh_ch = cv_i32_c + safe_chv_i32[None, start:end] - row_v_lo[:, None]
+    sh_p_ok = ~hp_c | ((sh_p >= 0) & (sh_p < digits))
+    sh_ch_ok = ~hc_c | ((sh_ch >= 0) & (sh_ch < digits))
+
+    cu_abs_c = jnp.abs(cu_c.astype(float_dtype))
+    pu_c = pu_abs_all[start:end]
+    chu_c = chu_abs_all[start:end]
+    prod_u_ok = ~nz_c | (
+        cu_abs_c * jnp.maximum(pu_c, chu_c)[None, :] <= bound_cap_f32
+    )
+    cap_shifts_ok = (
+        cap_shifts_ok & jnp.all(sh_p_ok & sh_ch_ok) & jnp.all(prod_u_ok)
+    )
+
+    p_term = jnp.where(
+        hp_c,
+        cu_abs_c
+        * pu_c[None, :]
+        * (p_f ** jnp.clip(sh_p, 0, digits).astype(float_dtype)),
+        zero_f,
+    )
+    ch_term = jnp.where(
+        hc_c,
+        cu_abs_c
+        * chu_c[None, :]
+        * (p_f ** jnp.clip(sh_ch, 0, digits).astype(float_dtype)),
+        zero_f,
+    )
+    row_term_mag = row_term_mag + jnp.sum(jnp.maximum(p_term, ch_term), axis=1)
+
+  up_slopes = jnp.concatenate(up_slope_chunks, axis=0)
+  up_abs = jnp.concatenate(up_abs_chunks, axis=0)
+
+  no_inexact_tie = ~jnp.any(row_near_inexact & (row_near_cnt > 1))
+  sh_out = center_v_i32 - row_v_lo
+  sh_out_ok = (arrays.center_unit == 0) | ((sh_out >= 0) & (sh_out < digits))
+  out_mag = jnp.where(
+      arrays.center_unit != 0,
+      jnp.abs(arrays.center_unit.astype(float_dtype))
+      * (p_f ** jnp.clip(sh_out, 0, digits).astype(float_dtype)),
+      zero_f,
+  )
+  total_mag = out_mag + jnp.asarray(2.0, dtype=float_dtype) * row_term_mag
+  row_v_headroom = (row_v_lo >= jnp.int32(-3 * v_lim)) & (
+      row_v_lo <= jnp.int32(min(3 * v_lim, int(jnp.iinfo(int_dtype).max) - digits))
+  )
+  cap_ok = (
+      jnp.asarray(d <= 131_072)
+      & cap_shifts_ok
+      & jnp.all(sh_out_ok)
+      & jnp.all(row_v_headroom)
+      & jnp.all(total_mag <= bound_cap_f32)
+  )
+
+  inv_n = jnp.asarray(
+      (1.0 / loss_size) if is_mean else 1.0, dtype=float_dtype
+  )
+  slopes_flat = (
+      jnp.concatenate([slopes_down_sum, up_slopes[:, None]], axis=1) * inv_n
+  )
+  abs_reduced = (
+      jnp.concatenate([margins_down_sum, up_abs[:, None]], axis=1) * inv_n
+  )
+  margins_flat = (
+      jnp.asarray((loss_size + 40) * _ROUNDING_UNIT, dtype=float_dtype)
+      * abs_reduced
+  )
+  vertex_down_flat = vertex_down_sum * inv_n
+
+  fast_valid = (
+      ~jnp.any(lr_bad)
+      & ~jnp.any(bias_bad)
+      & ~jnp.any(target_bad)
+      & losses_fin
+      & vert_avail_ok
+      & no_oor
+      & no_row_red
+      & jnp.all(param_val_in)
+      & jnp.all(n_j_in)
+      & jnp.all(ch_v_in)
+      & jnp.all(cv_out_ok)
+      & cv_all_in
+      & cu_coprime_ok
+      & R_matches
+      & loss_terms_ok
+      & ~multi_class_down
+      & no_inexact_tie
+      & cap_ok
+  )
+  return fast_valid, slopes_flat, margins_flat, vertex_down_flat
+
+
 def value_and_grad(
     fun: Callable[..., Any],
     argnums: SupportsIndex | Iterable[SupportsIndex] = 0,
@@ -658,12 +1141,10 @@ def value_and_grad(
       )
       return dlosses
 
-    # Two traces of fun. The center-keeping directions share one unbatched
-    # center and primal log_radii, so jax.linearize runs the integer center
-    # path and primal forward once for all of them and vmaps only the JVP
-    # pushforward; only the downward digit directions batch over centers.
-    digit_dlosses = eval_rays(digit_ray_fn, d * p)
-    (_, value), kept_jvp, (aux, group_inputs) = jax.linearize(
+    # Run primal forward + graph extraction first so affine models can bypass
+    # O(d*p) ray JVPs entirely and square models skip the 2*d probe rays when
+    # analytic grouping applies.
+    (primal_losses_flat, value), kept_jvp, (aux, group_inputs) = jax.linearize(
         at_centers(units, valuations, record_groups=True),
         log_radii,
         has_aux=True,
@@ -671,6 +1152,12 @@ def value_and_grad(
     analytic_groups = _grouping.coupled_groups_from_extracted(
         group_inputs, log_radii
     )
+    consts_ok = (
+        None
+        if analytic_groups is None
+        else _grouping.extracted_consts_exact_ok(group_inputs, log_radii)
+    )
+    out_of_range_flat = jnp.concatenate(out_of_ranges, axis=0)
 
     # Directions that keep every center: up on each coordinate (0..d - 1),
     # then the grouping probes du_j = +1, -1 for each coordinate (d..3d - 1).
@@ -700,44 +1187,100 @@ def value_and_grad(
       dlosses, _ = kept_jvp(ray_tangents_leaf)
       return dlosses
 
-    kept_dlosses = eval_rays(kept_ray_fn, 3 * d)
+    def _probe_groups_only(_: None) -> jax.Array:
+      probe_dlosses = eval_rays(lambda r: kept_ray_fn(r + jnp.int32(d)), 2 * d)
+      up = probe_dlosses[0::2]
+      down = probe_dlosses[1::2]
+      touch = (up != 0) | (down != 0) | out_of_range_flat[:, None]
+      return _grouping.groups_from_touch(touch)
 
-    # (d (p + 1), loss_size) tangents of the loss entries: digit directions at
-    # indices 0..p-1 of each coordinate, up at index p. The reductions below
-    # run on this one array, so the summation order does not depend on how the
-    # directions were batched.
-    ray_tangents = jnp.concatenate(
-        [digit_dlosses.reshape(d, p, loss_size), kept_dlosses[:d, None, :]],
-        axis=1,
-    ).reshape(d * num_directions, loss_size)
-    slopes_flat = reduce(ray_tangents, axis=1).reshape(d, num_directions)
-    # A sum of n contributions plus up to 20 units in the last place (ULPs) for
-    # transcendental ops (exp2/log1p) per contribution is within
-    # (n + 40) * (eps / 2) sum_i |x_i|.
-    margins_flat = (
-        (loss_size + 40)
-        * _ROUNDING_UNIT
-        * reduce(jnp.abs(ray_tangents), axis=1)
-    ).reshape(d, num_directions)
-    # Each loss entry's smallest downward (digit) tangent, then the reduction.
-    vertex_down_flat = reduce(
-        jnp.min(digit_dlosses.reshape(d, p, loss_size), axis=1), axis=1
-    )
-    up = kept_dlosses[d::2]
-    down = kept_dlosses[d + 1 :: 2]
-    out_of_range_flat = jnp.concatenate(out_of_ranges, axis=0)
-    # A NaN tangent (a loss row hit by an overflow) or an out-of-range radius
-    # counts as touching, which can only couple more coordinates.
-    touch = (up != 0) | (down != 0) | out_of_range_flat[:, None]
-    if analytic_groups is None:
-      groups = _grouping.groups_from_touch(touch)
-    else:
-      consts_ok = _grouping.extracted_consts_exact_ok(group_inputs, log_radii)
-      if consts_ok is None:
-        groups = analytic_groups
+    def _ray_slopes_and_groups(
+        _: None,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+      digit_dlosses = eval_rays(digit_ray_fn, d * p)
+      if analytic_groups is None:
+        kept_dlosses = eval_rays(kept_ray_fn, 3 * d)
+        up_dlosses = kept_dlosses[:d]
+        up = kept_dlosses[d::2]
+        down = kept_dlosses[d + 1 :: 2]
+        touch = (up != 0) | (down != 0) | out_of_range_flat[:, None]
+        grps = _grouping.groups_from_touch(touch)
       else:
-        probe_groups = _grouping.groups_from_touch(touch)
-        groups = jnp.where(consts_ok, analytic_groups, probe_groups)
+        up_dlosses = eval_rays(kept_ray_fn, d)
+        if consts_ok is None:
+          grps = analytic_groups
+        else:
+          grps = jax.lax.cond(
+              consts_ok, lambda _: analytic_groups, _probe_groups_only, None
+          )
+
+      ray_tangents = jnp.concatenate(
+          [digit_dlosses.reshape(d, p, loss_size), up_dlosses[:, None, :]],
+          axis=1,
+      ).reshape(d * num_directions, loss_size)
+      sl_flat = reduce(ray_tangents, axis=1).reshape(d, num_directions)
+      mg_flat = (
+          (loss_size + 40)
+          * _ROUNDING_UNIT
+          * reduce(jnp.abs(ray_tangents), axis=1)
+      ).reshape(d, num_directions)
+      vd_flat = reduce(
+          jnp.min(digit_dlosses.reshape(d, p, loss_size), axis=1), axis=1
+      )
+      return sl_flat, mg_flat, vd_flat, grps
+
+    if (
+        analytic_groups is not None
+        and group_inputs is not None
+        and isinstance(group_inputs.spec, _grouping.AffineGroupSpec)
+        and isinstance(group_inputs.arrays, _grouping.AffineGroupArrays)
+    ):
+      aff_arrays = group_inputs.arrays
+      target_dt = aff_arrays.center_unit.dtype
+      flat_u = jnp.concatenate([u.astype(target_dt) for u in units], axis=0)
+      flat_v = jnp.concatenate(
+          [v.astype(target_dt) for v in valuations], axis=0
+      )
+      flat_lr = jnp.concatenate([lr.reshape(-1) for lr in log_radii], axis=0)
+      flat_cu = jnp.concatenate(
+          [s.child_unit.astype(target_dt) for s in leaf_specs], axis=0
+      )
+      flat_cv = jnp.concatenate(
+          [s.child_valuation.astype(target_dt) for s in leaf_specs], axis=0
+      )
+      flat_vert = jnp.concatenate(vertices, axis=0)
+      flat_avail0 = jnp.concatenate([a[:, 0] for a in avails], axis=0)
+      flat_pos = jnp.concatenate([s.pos_speed for s in leaf_specs], axis=0)
+      flat_neg = jnp.concatenate([s.neg_speed for s in leaf_specs], axis=0)
+
+      fast_ok, fast_sl, fast_mg, fast_vd = _sparse_affine_slopes_kernel(
+          group_inputs.spec,
+          aff_arrays,
+          flat_u,
+          flat_v,
+          flat_lr,
+          flat_cu,
+          flat_cv,
+          flat_vert,
+          flat_avail0,
+          out_of_range_flat,
+          flat_pos,
+          flat_neg,
+          scale != 1,
+          primal_losses_flat,
+      )
+      if consts_ok is not None:
+        fast_ok = fast_ok & consts_ok
+      slopes_flat, margins_flat, vertex_down_flat, groups = jax.lax.cond(
+          fast_ok,
+          lambda _: (fast_sl, fast_mg, fast_vd, analytic_groups),
+          _ray_slopes_and_groups,
+          None,
+      )
+    else:
+      slopes_flat, margins_flat, vertex_down_flat, groups = (
+          _ray_slopes_and_groups(None)
+      )
 
     values_leaves: list[Any] = [None] * len(leaves)
     avail_leaves: list[Any] = [None] * len(leaves)
