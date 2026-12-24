@@ -17,11 +17,12 @@
 from padic_ml import _array
 from padic_ml import _movement
 from padic_ml import _tangent
+from padic_ml import affine
 from padic_ml import deep
-from padic_ml import radix
 from padic_ml import losses
 from padic_ml import ops
 from padic_ml import optimizers
+from padic_ml import radix
 
 __version__ = '0.1'
 
@@ -60,6 +61,7 @@ __all__ = [
     'Slopes',
     'absolute',
     'add',
+    'affine',
     'array',
     'asarray',
     'concatenate',

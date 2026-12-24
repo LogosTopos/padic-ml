@@ -5,12 +5,22 @@ Weights are ordered from coarse to fine. Host fitting uses NumPy integers.
 The JAX reference forward accepts parameter disks and exact input samples.
 """
 
+from functools import lru_cache, partial
 from typing import NamedTuple
 
+import jax.numpy as jnp
 import numpy as np
 from padic_ml import _array
+from padic_ml import _deep_disk
+from padic_ml import _movement
+from padic_ml import _muon
+from padic_ml import affine
 from padic_ml import ops
 from padic_ml import radix
+
+
+disk_forward = _deep_disk.forward
+disk_loss = _deep_disk.loss
 
 
 class Fit(NamedTuple):
@@ -129,6 +139,19 @@ def _advance(weights, updates, k):
   return tuple(result)
 
 
+def _samples(x, y, digits):
+  x, y = np.asarray(x), np.asarray(y)
+  if (y.shape != x.shape or x.ndim != 2 or x.dtype.kind != 'i'
+      or y.dtype.kind != 'i'):
+    raise ValueError('Expected paired signed integer matrices of identical shape')
+  dtype = np.result_type(x, y)
+  x, y = x.astype(dtype, copy=False), y.astype(dtype, copy=False)
+  _check_precision(x, digits)
+  if 4 * len(x) > np.iinfo(dtype).max:
+    raise OverflowError('Increase the integer width of the sample matrix')
+  return x, y
+
+
 def fit(x, y, depth, digits):
   """Jointly fit all active matrices one output digit at a time on the CPU.
 
@@ -136,14 +159,9 @@ def fit(x, y, depth, digits):
   A rank failure or an inconsistent batch returns the last accepted prefix.
   No hidden activations or teacher weights are needed.
   """
-  x, y = np.asarray(x), np.asarray(y)
-  if y.shape != x.shape or x.ndim != 2 or not np.issubdtype(y.dtype, np.signedinteger):
-    raise ValueError('Expected paired integer matrices with identical shape')
-  dtype = np.result_type(x, y)
-  x, y = x.astype(dtype, copy=False), y.astype(dtype, copy=False)
-  _check_precision(x, digits)
+  x, y = _samples(x, y, digits)
   weights = zeros(x, depth)
-  left = np.empty((0, len(x)), dtype=dtype)
+  left = np.empty((0, len(x)), dtype=x.dtype)
   for k in range(digits):
     q = 3**k
     pred, columns = _pass(weights, x, k + 1, record=k < depth)
@@ -151,8 +169,6 @@ def fit(x, y, depth, digits):
       if sum(m.shape[1] for m in columns) > len(x):
         return Fit(weights, k, 'rank')
       a = np.concatenate(columns, axis=1)
-      if 4 * len(x) > np.iinfo(dtype).max:
-        raise OverflowError('Increase the integer width of the sample matrix')
       left = _extend(a, left)
       if left is None:
         return Fit(weights, k, 'rank')
@@ -164,3 +180,119 @@ def fit(x, y, depth, digits):
       return Fit(weights, k, 'inconsistent')
     weights = candidate
   return Fit(weights, digits, 'complete')
+
+
+class Stage(NamedTuple):
+  """Diagnostics for one trit of continuous training in the new basis."""
+
+  trit: int
+  before: float
+  after: float
+  accepted: int
+  fallback: int
+  matches: float
+
+
+class Training(NamedTuple):
+  """Candidate weights and count of exactly matched low trits."""
+
+  weights: tuple[np.ndarray, ...]
+  verified: int
+  reason: str
+  stages: tuple[Stage, ...]
+
+
+@lru_cache(maxsize=8)
+def _trainer(rate, ns_steps):
+  rules = _movement.MovementRules(
+      domain=_movement.Domain.Z_P, upward_vertex=_movement.Vertex.STOP)
+  opt = _muon.muon(learning_rate=rate, rules=rules, ns_steps=ns_steps)
+  objective = partial(affine.affine_loss, integer_centers=True)
+  grad = partial(affine.affine_slopes, integer_centers=True)
+  return opt, _muon.muon_step(objective, opt, value_and_grad=grad)
+
+
+def basis(a):
+  """Find S with A[pivots] S = I modulo 3, using only input features."""
+  if a.shape[1] > len(a):
+    return None
+  if 4*len(a) > np.iinfo(a.dtype).max:
+    raise OverflowError('Increase the integer width of the sample matrix')
+  left = _extend(a % 3, np.empty((0, len(a)), dtype=a.dtype))
+  if left is None:
+    return None
+  # The left inverse is supported exactly on the chosen independent rows.
+  return left[:, np.any(left != 0, axis=0)]
+
+
+def _learn_trit(features, target, rate, ns_steps, steps):
+  """Fit a single quotient by disk descent. Do not solve against pivot labels."""
+  opt, step = _trainer(rate, ns_steps)
+  x = jnp.asarray(features)
+  y = _array.array(target, p=3, log_radius=-1.)
+  z = _array.array(jnp.zeros((x.shape[1], y.shape[1]), dtype=x.dtype),
+                   p=3, radius=1.)
+  state = opt.init(z)
+  accepted = fallback = 0
+  for i in range(steps):
+    z, state, report = step(z, state, x, y)
+    if i == 0:
+      before = float(report.before)
+    if not report.accepted:
+      break
+    accepted += 1
+    fallback += int(report.fallback)
+  trits = np.asarray(jnp.where(z.log_radius < 0, z.center % 3, 0))
+  return trits, before, float(report.after), accepted, fallback
+
+
+def hybrid(x, y, depth, digits, *, warmup=None, steps=16, learning_rate=.25,
+           ns_steps=5, change_basis=True):
+  """Fit a low prefix exactly, then train the remaining trits with Muon.
+
+  warmup defaults to digits-1. Set it to 0 to use continuous steps for
+  every trit. Each stage learns joint increments for *all* visible layers.
+  If the next trit is inconsistent, return the better of its rounded
+  proposal and a zero increment per output, and stop before carrying
+  unverified digits into the next stage. verified counts exact trits only.
+  """
+  if warmup is None:
+    warmup = digits - 1
+  if not 0 <= warmup < digits or steps < 1:
+    raise ValueError('Expected 0 <= warmup < digits and positive steps')
+  x, y = _samples(x, y, digits)
+  start = fit(x, y, depth, warmup) if warmup else Fit(zeros(x, depth), 0, 'complete')
+  if start.digits < warmup:
+    return Training(start.weights, start.digits, start.reason, ())
+  weights, trace = start.weights, []
+  for k in range(warmup, digits):
+    # The design is fixed once every layer has become visible.
+    rebuild = k == warmup or k < depth
+    pred, columns = _pass(weights, x, k+1, record=rebuild)
+    if rebuild:
+      a = np.concatenate(columns, axis=1)
+      if change_basis:
+        s = basis(a)
+        if s is None:
+          return Training(weights, k, 'rank', tuple(trace))
+        a = (a @ s) % 3
+    q = 3**k
+    labels = y % (3*q)
+    target = ((labels - pred) // q) % 3
+    z, *stats = _learn_trit(a, target, learning_rate, ns_steps, steps)
+    delta = (s @ z) % 3 if change_basis else z.copy()
+    # Recheck rounded point predictions on the full neural network.
+    # On this quotient the output columns are independent.
+    trial = _advance(weights, delta, k)
+    correct = predict(trial, x, k+1) == labels
+    baseline = pred == labels
+    worse = correct.sum(axis=0) < baseline.sum(axis=0)
+    if worse.any():
+      delta[:, worse] = 0
+      trial = _advance(weights, delta, k)
+      correct = predict(trial, x, k+1) == labels
+    weights = trial
+    trace.append(Stage(k, *stats, float(correct.mean())))
+    if not correct.all():
+      return Training(weights, k, 'partial', tuple(trace))
+  return Training(weights, digits, 'complete', tuple(trace))
