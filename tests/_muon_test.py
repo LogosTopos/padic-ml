@@ -125,3 +125,10 @@ def test_optax_interface_jittable_at_other_prime():
 def test_invalid_momentum(momentum):
   with pytest.raises(ValueError):
     fit(momentum=momentum)
+
+
+def test_numpy_decay_keeps_momentum_in_radius_precision():
+  w = pml.array([[0]], p=3, radius=1.)
+  opt, step = fit(momentum=np.float64(.95))
+  _, state, _ = step(w, opt.init(w), jnp.array([[1]]), jnp.array([[2]]))
+  assert state[0].dtype == w.log_radius.dtype

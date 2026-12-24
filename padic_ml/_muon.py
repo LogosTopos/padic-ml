@@ -92,6 +92,8 @@ def muon(
   if not 0 <= momentum < 1 or not isinstance(ns_steps, int) or ns_steps < 0:
     raise ValueError('Expected 0 <= momentum < 1 and integer ns_steps >= 0.')
   rate = _descent.device_time(learning_rate)
+  # A NumPy scalar must not upcast the radius history under JAX x64.
+  momentum = float(momentum)
 
   def init(params):
     leaves = jax.tree.leaves(params, is_leaf=_movement.is_parray)
@@ -145,6 +147,10 @@ def _single(params, slopes, proposal):
   return _proposal(params, tree, rays, speeds, proposal.time, proposal.rules)
 
 
+def _moving(update):
+  return jnp.any(jnp.stack([jnp.any(s > 0) for s in jax.tree.leaves(update.speed)]))
+
+
 def muon_step(
     loss_fn: Callable,
     optimizer: _descent.GradientTransformation,
@@ -162,15 +168,16 @@ def muon_step(
   """
   if max_backtracks < 0:
     raise ValueError('max_backtracks must be non-negative.')
-  grad = _tangent.value_and_grad(loss_fn) if value_and_grad is None else value_and_grad
+  grad = (
+      _tangent.value_and_grad(loss_fn) if value_and_grad is None else value_and_grad
+  )
   budget = max_backtracks + 1
 
   @jax.jit
   def step(params, state, *batch):
     before, slopes = grad(params, *batch)
     proposal, new_state = optimizer.update(slopes, state, params)
-    any_move = jnp.any(jnp.stack([jnp.any(s > 0)
-                                  for s in jax.tree.leaves(proposal.speed)]))
+    any_move = _moving(proposal)
 
     def search(update):
       def cond(carry):
@@ -195,8 +202,7 @@ def muon_step(
 
     def recover(_):
       one = _single(params, slopes, proposal)
-      can_move = jnp.any(jnp.stack([jnp.any(s > 0)
-                                    for s in jax.tree.leaves(one.speed)]))
+      can_move = _moving(one)
       k, p, loss, ok = jax.lax.cond(can_move, search, lambda _: empty, one)
       return n + k, p, loss, ok
 

@@ -70,3 +70,23 @@ def test_integral_fast_path_with_partial_column_tile(loss):
   baseline, b = fast(w, x, y, loss=loss)
   np.testing.assert_allclose(value, baseline, atol=1e-6)
   np.testing.assert_allclose(a.values, b.values, atol=1e-6)
+
+
+def test_classification_slopes_drive_checked_muon_across_vertex():
+  from functools import partial
+
+  rules = pml.optimizers.MovementRules(
+      domain=pml.Domain.Z_P, upward_vertex=pml.optimizers.Vertex.STOP)
+  opt = pml.optimizers.muon(learning_rate=.12, rules=rules)
+  loss = partial(slope.affine_loss, loss='ce')
+  grad = partial(slope.affine_slopes, loss='ce')
+  x = jnp.array([[1, 0], [0, 1], [1, 3], [1, 6], [6, 1], [3, 1]])
+  y = jnp.array([0, 1, 0, 0, 1, 1])
+  w = pml.array([[0, 0], [0, 0]], radius=1., p=3)
+  state = opt.init(w)
+  step = pml.optimizers.muon_step(loss, opt, value_and_grad=grad)
+  for _ in range(10):
+    w, state, r = step(w, state, x, y)
+    assert r.after < r.before and not r.fallback
+  assert jnp.min(w.log_radius) < -1
+  assert pml.losses.softmax_cross_entropy(x @ w, y).mean() < .20
