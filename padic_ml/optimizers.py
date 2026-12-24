@@ -24,6 +24,7 @@ from typing import Any
 from padic_ml import _descent
 from padic_ml import _momentum
 from padic_ml import _movement
+from padic_ml import _muon
 
 GradientTransformation = _descent.GradientTransformation
 MoveEvents = _movement.MoveEvents
@@ -33,6 +34,9 @@ SecondMoment = _momentum.SecondMoment
 Update = _movement.Update
 Vertex = _movement.Vertex
 adam = _momentum.adam
+muon = _muon.muon
+muon_step = _muon.muon_step
+MuonReport = _muon.MuonReport
 apply_updates = _movement.apply_updates
 
 
@@ -103,11 +107,14 @@ __all__ = [
     'GradientTransformation',
     'MoveEvents',
     'MovementRules',
+    'MuonReport',
     'OptState',
     'SecondMoment',
     'Update',
     'Vertex',
     'adam',
     'apply_updates',
+    'muon',
+    'muon_step',
     'sgd',
 ]

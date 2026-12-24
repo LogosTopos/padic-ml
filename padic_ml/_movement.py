@@ -541,8 +541,10 @@ def clip_with_events(
     speed: Any,
     requested_time: Any,
     rules: MovementRules,
+    *,
+    independent: bool = False,
 ) -> tuple[Update, jax.Array, jax.Array, jax.Array]:
-  """Clips `requested_time` at the first vertex arrival across all leaves.
+  """Clip a proposed motion at vertex arrivals.
 
   Each moving coordinate's arrival time is its distance to the next vertex
   divided by its speed, in the log radius dtype (see `MoveEvents` for the
@@ -554,11 +556,13 @@ def clip_with_events(
     speed: Per-leaf physical speed pytree.
     requested_time: Positive requested step duration.
     rules: Movement choices (`MovementRules`).
+    independent: Cap speeds independently at each coordinate's first vertex
+      instead of stopping the entire update at the earliest hit.
 
   Returns:
     `(update, moved, arrived, clipped)`: the `Update`, `(num_params,)` masks of
-    coordinates that move and that land on a vertex, and whether the step was
-    clipped before the requested time.
+    coordinates that move and that land on a vertex, and whether any
+    coordinate was clipped before the requested time.
   """
   check_rules(rules)
   leaves, treedef = jax.tree_util.tree_flatten(params, is_leaf=is_parray)
@@ -594,8 +598,8 @@ def clip_with_events(
       geoms.append(None)
       leaf_rays.append(None)
 
-  h = jnp.minimum(requested_time, min_t)
-  step_clipped = h < requested_time
+  h = requested_time if independent else jnp.minimum(requested_time, min_t)
+  step_clipped = min_t < requested_time
 
   out_rays = []
   out_speeds = []
@@ -611,7 +615,12 @@ def clip_with_events(
     landed = g.active & g.clips & (g.t_hit <= h)
     moved = g.active & is_pos_finite(h)
     out_rays.append(jnp.where(g.active, ray, -1))
-    out_speeds.append(jnp.where(g.active, g.speed, 0.0))
+    speed = g.speed
+    if independent:
+      # Keep a scalar time and a reusable displacement for backtracking.
+      fraction = jnp.where(landed, g.t_hit, h) / h
+      speed = jnp.maximum(speed * fraction, jnp.finfo(speed.dtype).tiny)
+    out_speeds.append(jnp.where(g.active, speed, 0.0))
     out_landed.append(landed)
     moved_flat.append(moved.reshape(-1))
     arrived_flat.append((moved & landed).reshape(-1))
