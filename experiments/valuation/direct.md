@@ -17,10 +17,10 @@ is correct modulo 243. This check can miss errors on unseen inputs.
 
 | Dimension | Scalar labels | Lift median ms | Direct median ms | Median lift/direct | Lift pass | Direct pass |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 128 | 3,584 | 2.04 | 0.46 | 4.61 | 31/32 | 31/32 |
-| 512 | 14,336 | 5.44 | 1.08 | 5.13 | 32/32 | 32/32 |
-| 2,048 | 57,344 | 21.30 | 3.69 | 5.39 | 32/32 | 32/32 |
-| 8,192 | 229,376 | 88.95 | 15.57 | 5.90 | 32/32 | 32/32 |
+| 128 | 3,584 | 1.94 | 0.42 | 4.35 | 31/32 | 31/32 |
+| 512 | 14,336 | 5.98 | 1.15 | 5.28 | 32/32 | 32/32 |
+| 2,048 | 57,344 | 21.05 | 3.68 | 5.65 | 32/32 | 32/32 |
+| 8,192 | 229,376 | 103.36 | 18.02 | 5.85 | 32/32 | 32/32 |
 
 Seeds 60000 through 60031, eight teacher units, width $w=14$, depth $K=5$,
 NumPy 2.3.5. At dimension 128, seed 60002 gives rank loss after projecting

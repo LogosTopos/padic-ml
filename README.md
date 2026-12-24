@@ -1,5 +1,9 @@
 # padic-ml
 
+> **Research branch** · [Valuation-aware updates and experiments](experiments/valuation/README.md)
+> includes the CPU benchmarks, JAX disk replay, Muon comparison and
+> multiscale gates developed in this fork. The package API below is unchanged.
+
 A JAX library for continuous optimization of *p*-adic models on Berkovich space,
 implementing the methods of *Continuous Optimization for p-adic Models*
 (NeurIPS 2026; [arXiv:2609.25501](https://arxiv.org/abs/2609.25501)).
