@@ -70,7 +70,7 @@ def test_continuous_steps_alone_can_learn_all_four_trits():
 def test_conflicting_labels_stop_before_higher_trits():
   x = np.array([[1], [3], [1], [1], [3]])
   y = x + np.array([[3], [0], [3], [0], [0]])
-  f = deep.hybrid(x, y, 1, 4, warmup=1)
+  f = deep.hybrid(x, y, 1, 4)
   assert (f.reason, f.verified, len(f.stages)) == ('partial', 1, 1)
   assert f.stages[0].matches == .8
   np.testing.assert_array_equal(deep.predict(f.weights, x, 1), y % 3)
@@ -81,3 +81,12 @@ def test_rank_failure_never_counts_unidentifiable_trits():
   y = np.zeros_like(x)
   f = deep.hybrid(x, y, 2, 2)
   assert (f.reason, f.verified, f.stages) == ('rank', 1, ())
+
+
+def test_partial_proposal_never_becomes_a_verified_disk_digit():
+  w = (np.array([[5], [4]]), np.array([[2]]))
+  disks = deep.to_disks(deep.Training(w, 1, 'partial', ()))
+  np.testing.assert_array_equal(disks[0].center, [[2], [1]])
+  np.testing.assert_array_equal(disks[0].log_radius, -1.)
+  np.testing.assert_array_equal(disks[1].center, [[0]])
+  np.testing.assert_array_equal(disks[1].log_radius, 0.)

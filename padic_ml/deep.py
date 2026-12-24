@@ -98,8 +98,10 @@ def design(weights, x, k):
 
 
 def to_disks(result):
-  """Embed a fitted prefix as disks. Unseen layers stay at the Gauss point."""
-  return tuple(_array.array(w, p=3, log_radius=-float(max(result.digits-i, 0)))
+  """Embed only the verified prefix of fit or hybrid as parameter disks."""
+  digits = result.digits if isinstance(result, Fit) else result.verified
+  return tuple(_array.array(w % (3**max(digits-i, 0)), p=3,
+                            log_radius=-float(max(digits-i, 0)))
                for i, w in enumerate(result.weights))
 
 
@@ -250,8 +252,9 @@ def hybrid(x, y, depth, digits, *, warmup=None, steps=16, learning_rate=.25,
            ns_steps=5, change_basis=True):
   """Fit a low prefix exactly, then train the remaining trits with Muon.
 
-  warmup defaults to digits-1. Set it to 0 to use continuous steps for
-  every trit. Each stage learns joint increments for *all* visible layers.
+  Try at most warmup exact trits (default digits-1). On inconsistency
+  switch to continuous steps at the first unresolved trit. Use warmup=0
+  to train every trit in this way. All visible layers participate.
   If the next trit is inconsistent, return the better of its rounded
   proposal and a zero increment per output, and stop before carrying
   unverified digits into the next stage. verified counts exact trits only.
@@ -262,12 +265,12 @@ def hybrid(x, y, depth, digits, *, warmup=None, steps=16, learning_rate=.25,
     raise ValueError('Expected 0 <= warmup < digits and positive steps')
   x, y = _samples(x, y, digits)
   start = fit(x, y, depth, warmup) if warmup else Fit(zeros(x, depth), 0, 'complete')
-  if start.digits < warmup:
+  if start.reason == 'rank':
     return Training(start.weights, start.digits, start.reason, ())
   weights, trace = start.weights, []
-  for k in range(warmup, digits):
+  for k in range(start.digits, digits):
     # The design is fixed once every layer has become visible.
-    rebuild = k == warmup or k < depth
+    rebuild = k == start.digits or k < depth
     pred, columns = _pass(weights, x, k+1, record=rebuild)
     if rebuild:
       a = np.concatenate(columns, axis=1)
