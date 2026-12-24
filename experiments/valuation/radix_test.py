@@ -101,3 +101,43 @@ def test_separate_disk_arithmetic_loses_shared_dependence():
     remainder = z - 3 * radix.shift(z)
     assert int(remainder.center) == 2
     assert float(remainder.log_radius) == -2.
+
+
+@pytest.mark.parametrize('p', [2, 3, 5])
+def test_divisible_is_shift_difference_on_points(p):
+    z = pml.array(np.arange(-100, 100), p=p)
+    direct = radix.divisible(z, 2)
+    expanded = radix.shift(z, 2) - radix.shift(z-1, 2)
+    np.testing.assert_array_equal(direct.center, expanded.center)
+
+
+def test_divisible_tight_on_all_prefixes():
+    # Enumerate every descendant modulo 81, including early prefix failures.
+    x = np.arange(81)[:, None]
+    k = np.arange(5)[None, :]
+    level = x % (3**k)
+    for s in range(1, 5):
+        out = radix.divisible(pml.array(x + 0*k, p=3, log_radius=-k*1.), s)
+        members = np.arange(81) % (3**k[..., None]) == level[..., None]
+        matches = np.arange(81) % (3**s) == 0
+        any_in = (members & matches).any(axis=-1)
+        any_out = (members & ~matches).any(axis=-1)
+        np.testing.assert_array_equal(out.log_radius == 0, any_in & any_out)
+        resolved = np.isneginf(out.log_radius)
+        np.testing.assert_array_equal(out.center[resolved], any_in[resolved])
+
+
+def test_fusion_resolves_dependency_erased_by_independent_disks():
+    z = pml.array(9, p=3, log_radius=-2.)
+    expanded = radix.shift(z, 2) - radix.shift(z-1, 2)
+    assert expanded.log_radius == 0.
+    direct = radix.divisible(z, 2)
+    assert direct.center == 1 and pml.ispadic(direct)
+
+
+def test_divisible_can_choose_child_at_last_unknown_digit():
+    def loss(w):
+        return pml.losses.direct_loss(radix.divisible(w-2), jnp.array([1])).mean()
+    w = pml.array(0, p=3, radius=1.)
+    slopes = jax.jit(pml.grad(loss))(w)
+    np.testing.assert_allclose(slopes.values, [1.5, 1.5, -1.5, 0.], atol=1e-6)

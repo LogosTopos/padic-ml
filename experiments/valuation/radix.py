@@ -37,3 +37,30 @@ def shift(
     z = x.log_radius + s.astype(x.log_radius.dtype)
     radius = -_numerics.one_sided_max(-z, jnp.zeros_like(z))
     return pml.PArray(unit=unit, valuation=valuation, log_radius=radius, p=x.p)
+
+
+@_array.typed
+def divisible(
+    x: jt.Shaped[pml.PArray, '*N'], places: int = 1
+) -> jt.Shaped[pml.PArray, '*N']:
+    """Indicator of p**places Z_p. Call divisible(x-a, s) for a coset.
+
+    Tight at all vertices. On an edge joining a mixed vertex to a constant
+    child, map the physical distance from the child quadratically to a radius.
+    This gives zero derivative where the child becomes an exact point.
+    """
+    if places < 1:
+        raise ValueError('places must be positive')
+    dtype = x.log_radius.dtype
+    p = jnp.asarray(x.p, dtype=dtype)
+    norm = jnp.where(x.unit == 0, -jnp.inf, -x.valuation.astype(dtype))
+    log_threshold = jnp.maximum(norm, 1 - places)
+    delta = x.log_radius - log_threshold
+    t = -_numerics.one_sided_max(-delta, jnp.zeros_like(delta))
+    fraction = 1 + p / (p-1) * jnp.expm1(t * jnp.log(p))
+    live = (t > -1) & (fraction > 0)
+    log_r = 2 * jnp.log(jnp.where(live, fraction, 1.)) / jnp.log(p)
+    log_r = jnp.where(live, log_r, -jnp.inf)
+    unit = ((x.unit == 0) | (x.valuation >= places)).astype(x.dtype)
+    return pml.PArray(unit=unit, valuation=jnp.zeros_like(unit),
+                      log_radius=_numerics.mask_nan(jnp.isnan(delta), log_r), p=x.p)
