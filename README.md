@@ -1,8 +1,13 @@
 # padic-ml
 
-> **Research branch** · [Valuation-aware updates and experiments](experiments/valuation/README.md)
-> includes the CPU benchmarks, JAX disk replay, Muon comparison and
-> multiscale gates developed in this fork. The package API below is unchanged.
+> **Research branch** · [Experiments and reproduction guide](experiments/valuation/README.md)
+>
+> This fork adds [Muon on disk trees](experiments/valuation/tree_muon.md),
+> [fast affine slopes](experiments/valuation/slope.md),
+> [joint fitting with noisy observations](experiments/valuation/noise_grid.md)
+> and [radix gates](experiments/valuation/expressivity.md).
+> Install this checkout with `python -m pip install -e ".[test]"` for these features.
+> The original SGD and Adam interfaces remain available.
 
 A JAX library for continuous optimization of *p*-adic models on Berkovich space,
 implementing the methods of *Continuous Optimization for p-adic Models*
@@ -59,6 +64,15 @@ def step(params, state, x_batch, y_batch):
 for _ in range(24):
   params, state, loss = step(params, state, x, y)
 ```
+
+### Checked matrix updates in this fork
+
+Use `pml.optimizers.muon(learning_rate=..., rules=rules)` to propose joint steps.
+For a deterministic loss, `pml.optimizers.muon_step(loss_fn, opt)` returns a
+JIT-compiled function that accepts strict improvements on the current batch.
+It tries a single feasible ray if the joint direction fails. A flat start can
+still require structural information. The [runnable matrix example and
+ablation](experiments/valuation/tree_muon.md) cover both cases.
 
 ### Optimizers and paper settings
 

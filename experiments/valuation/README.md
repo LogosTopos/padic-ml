@@ -2,12 +2,19 @@
 
 如果读出权重含有因子 $3^s$，其输入方向的第 $j$ 位最早只能在输出的第 $j+s$ 位显现。提前固定这个方向会在证据出现前排除可能的解。本分支从这个观察出发，研究哪些参数应同时更新、哪些应该等待，以及如何避免枚举所有数字组合。
 
-**目前最有用的结论**是，允许尚不可观测的参数保持自由，再按当前残差决定新方向，能显著改善低位降秩的回归。对初始满秩的目标，统一和延迟两种调度在小实验中完全相同。这里的快速更新利用了模型的代数结构。导出接口仍保留上游的 SGD 和 Adam，所有新代码都在本目录。
+**目前最有用的结论**是，允许尚不可观测的参数保持自由，再按当前残差决定新方向，能显著改善低位降秩的回归。对初始满秩的目标，统一和延迟两种调度在小实验中完全相同。这里的快速更新利用了模型的代数结构。
+
+**新增训练接口** [pml.optimizers.muon 和 muon_step](tree_muon.md) 已进入主包。前者构造矩阵动量提案，后者用同批次的真实损失做验收。原有 SGD 和 Adam 的调用方式不变。实验代码保留在本目录。
 
 ## 结果导航
 
 | 需要验证的问题 | 主要结果 | 推导与复现 |
 |---|---|---|
+| 多矩阵 Muon 能否跨越分叉 | 在 10% 错标的双表回归中实际训练最多 32,768 个参数。测试首位和四位命中率可能偏好不同方法 | [训练、反例与消融](tree_muon.md) |
+| 所有单坐标斜率都平坦怎么办 | 用平方模 3 的像推断一张表的首位，在相同训练集上将未见配对四位准确率从 1.29% 提到 96.08% | [被动观测初始化](unlock.py) |
+| 仿射斜率能否省掉逐参数的全图重算 | 每个样本和输出只需对至多一个数字做修正。支持分类和回归 | [推导与计时](slope.md) |
+| 能主动改变上下文时怎样抗噪 | 有界整数错标可以用两次观测精确消去，缩放前已存在的共同偏差仍会失败 | [配对读数](noise_grid.md) |
+| 如何打破整系数模型的同余限制 | 跨位移位可构造任意有限前缀表，融合后精确表示剩余类。学习难点在于平坦区与样本覆盖 | [表达力](expressivity.md) · [训练移位前的参数](radix.md) |
 | 原型的 99.2% 是否来自选位顺序 | 新种子下，随机选不同子节点时 44.1% 到 65.7%，优先保留未激活单元时 44.1% 到 99.4% | [独立审计](audit.md) · [小规模枚举对照](oracle/README.md) |
 | 平方网络能否去掉枚举 | 更新已激活行，再对新残差做对称消元。放开固定锚后，两批各 1,000 个函数全恢复 | [联合更新与可识别性](lift.md) |
 | 已有完整标签时应该用什么 | 配对查询下，一次全精度消元在同一批数据上快约 4.35 至 5.85 倍 | [专用对照](direct.md) |
@@ -30,13 +37,20 @@ python -m experiments.valuation.direct
 python -m experiments.valuation.audit --start 52000
 python -m experiments.valuation.muon
 python -m experiments.valuation.multiscale
+python -m experiments.valuation.noise_grid
+
+# JAX
+python -m experiments.valuation.pair_net
+python -m experiments.valuation.unlock
+python -m experiments.valuation.slope_bench
+python -m experiments.valuation.radix_bench
 ```
 
 验证本目录，包括与原库的交叉检查
 
 ```bash
-python -m pytest -q experiments/valuation
-JAX_ENABLE_X64=1 python -m pytest -q experiments/valuation
+python -m pytest -q tests/_muon_test.py experiments/valuation
+JAX_ENABLE_X64=1 python -m pytest -q tests/_muon_test.py experiments/valuation
 ```
 
 ## 在自己的数据上使用
@@ -69,6 +83,6 @@ print(state.depth, trace)
 
 ## 后续实验
 
-优先解决低位错标。普通随机样本的三次模型中，精确提升遇到一条错标即可失败，固定 16 次子样本提案也会随维数迅速退化。值得在同一错标预算下比较局部修正和允许暂缓决定的更新，并报告全部训练代价及未见数据上的距离。
+双表模型的第一位可以从平方的像得到，四位准确率却仍受细位学习影响。先比较等预算的学习率搜索与分阶段控制矩阵更新，再把最好的两种方法用于有跨输出混合的网络。当前模型各通道共享数据索引，前向没有跨通道混合。需要把这点和全连接隐藏层区别开来。
 
-另一条方向是把可学习的多尺度门放在低维联合更新之前，先测试稀疏和稠密投影任务，再考虑堆叠多层。当前门使用精确点输入。圆盘跨越分支时如何训练仍待验证。
+噪声实验也有两种不同条件。双表模型与移位模型只用已有样本。三次网络的两读纠错允许选取上下文，普通随机输入上没有这种便利。后续应单独报告每个条件下的观测数、训练损失和未见样本的预测精度。
