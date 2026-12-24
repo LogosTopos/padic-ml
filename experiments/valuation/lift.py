@@ -9,6 +9,8 @@ rows: (rank, dim), probes: (dim, width), observed: (dim, width).
 from dataclasses import dataclass
 import numpy as np
 
+from experiments.valuation.field import right_inverse
+
 
 @dataclass
 class Squares:
@@ -28,28 +30,6 @@ class Squares:
 def empty(probes):
     return Squares(np.zeros(0, dtype=probes.dtype),
                    np.zeros((0, len(probes)), dtype=probes.dtype), 0)
-
-
-def right_inverse(a):
-    """Right inverse of a full-row-rank matrix modulo 3. Return None on rank loss."""
-    m, n = a.shape
-    aug = np.column_stack((a % 3, np.eye(m, dtype=a.dtype)))
-    pivots = []
-    for i in range(m):
-        candidates = np.flatnonzero(aug[i, :n])
-        # Rows already reduced by earlier pivots are tested in their given order.
-        if not len(candidates):
-            return None
-        j = candidates[0]
-        aug[i] = aug[i] * aug[i, j] % 3
-        mult = aug[:, j].copy()
-        mult[i] = 0
-        aug = (aug - mult[:, None] * aug[i]) % 3
-        pivots.append(j)
-    out = np.zeros((n, m), dtype=a.dtype)
-    if m:
-        out[pivots] = aug[:, n:]
-    return out
 
 
 def split_normal(residual, z, capacity):

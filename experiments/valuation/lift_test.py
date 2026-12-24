@@ -3,8 +3,9 @@ import numpy as np
 import pytest
 
 from experiments.valuation.lift import (
-    empty, fit_columns, fit_samples, polarize, right_inverse, step,
+    empty, fit_columns, fit_samples, polarize, step,
 )
+from experiments.valuation.field import right_inverse
 from experiments.valuation.lift_bench import paired_labels, teacher
 
 
